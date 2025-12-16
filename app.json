@@ -2,7 +2,7 @@
   "expo": {
     "name": "EduSpheree",
     "slug": "NicolitesApp",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/EduSphere.png",
     "userInterfaceStyle": "light",
@@ -15,8 +15,10 @@
     "ios": {
       "supportsTablet": true,
       "infoPlist": {
-        "NSCameraUsageDescription": "Allow $(PRODUCT_NAME) to access your camera"
-      }
+        "NSCameraUsageDescription": "Allow $(PRODUCT_NAME) to access your camera",
+        "ITSAppUsesNonExemptEncryption": false
+      },
+      "bundleIdentifier": "com.alvinp.NicolitesApp"
     },
     "android": {
       "adaptiveIcon": {
@@ -25,9 +27,30 @@
       },
       "edgeToEdgeEnabled": true,
       "permissions": [
-        "android.permission.CAMERA"
+        "android.permission.CAMERA",
+        "android.permission.INTERNET"
       ],
-      "package": "com.alvinp.NicolitesApp"
+      "package": "com.alvinp.NicolitesApp",
+      "usesCleartextTraffic": true,
+      "networkSecurityConfig": {
+        "domain-config": [
+          {
+            "domain": "143.198.208.141",
+            "cleartextTrafficPermitted": true
+          },
+          {
+            "domain": "edusphere-nsms.com",
+            "cleartextTrafficPermitted": false
+          },
+          {
+            "domain": "www.edusphere-nsms.com",
+            "cleartextTrafficPermitted": false
+          }
+        ],
+        "base-config": {
+          "cleartextTrafficPermitted": false
+        }
+      }
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -35,9 +58,9 @@
     "plugins": [],
     "extra": {
       "eas": {
-        "projectId": "88f65f6d-93a2-4594-9596-0071fe6f20db"
+        "projectId": "9a970026-44fd-4804-b8d5-c63c303814f8"
       }
     },
-    "owner": "alvinpanganiban"
+    "owner": "ryuuuuu"
   }
 }

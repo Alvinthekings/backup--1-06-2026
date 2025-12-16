@@ -1,27 +1,56 @@
 import axios from 'axios';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-// Laravel API (your existing backend)
-export const BASE_URL = 'https://www.edusphere-nsms.com/api';
-
 // Check if we're in development mode
 const __DEV__ = typeof __DEV__ !== 'undefined' ? __DEV__ : process.env.NODE_ENV === 'development';
 
+// Laravel API (your existing backend) - using production domain
+export const BASE_URL = 'https://www.edusphere-nsms.com/api';
+
 // Flask encoder API - with fallback options
 const FLASK_URLS = [
-  'http://143.198.208.141:5000',  // Primary server
-  // Add your HTTPS Flask URL here if available
-  // 'https://your-flask-server.herokuapp.com',
+  'https://143.198.208.141:5000',  // Primary HTTPS server (if available)
+  'http://143.198.208.141:5000',   // Fallback HTTP server (for development/testing)
+  // Add additional backup servers here
 ];
 
+// Production-safe URL selection
 export const FLASK_URL = __DEV__ ? 'http://localhost:5000' : FLASK_URLS[0];
+
+// Production environment detection
+const IS_PRODUCTION = !__DEV__ && (typeof navigator !== 'undefined' && navigator.product === 'ReactNative');
 
 console.log('[DEBUG] Environment:', __DEV__ ? 'DEVELOPMENT' : 'PRODUCTION');
 console.log('[DEBUG] Flask URL selected:', FLASK_URL);
 
+// Network connectivity check for mobile data issues
+export const checkNetworkConnectivity = async () => {
+  try {
+    console.log('[DEBUG] Checking network connectivity...');
+    const response = await axios.get(`${BASE_URL}/health-check`, {
+      timeout: 10000,
+      headers: { 'Content-Type': 'application/json' }
+    });
+    console.log('[DEBUG] Network connectivity: OK');
+    return { connected: true, response: response.status };
+  } catch (error) {
+    console.log('[DEBUG] Network connectivity check failed:', {
+      message: error.message,
+      code: error.code,
+      status: error.response?.status
+    });
+    return { 
+      connected: false, 
+      error: error.message,
+      code: error.code,
+      isMobileDataIssue: error.code === 'NETWORK_ERROR' || error.message?.includes('Network request failed')
+    };
+  }
+};
+
 const client = axios.create({
   baseURL: BASE_URL,  
-  timeout: 20000,
+  timeout: 45000, // Increased timeout for mobile networks
   headers: { 'Content-Type': 'application/json' },
 });
 
@@ -88,13 +117,26 @@ export const login = async (email, password) => {
 };
 
 // ✅ Call Laravel Flask proxy (primary method for production)
-export const encodeFace = async (imageBase64) => {
+export const encodeFace = async (imageBase64, progressCallback = null) => {
   console.log('[DEBUG] Starting encodeFace...');
   console.log('[DEBUG] Environment:', __DEV__ ? 'DEVELOPMENT' : 'PRODUCTION');
   console.log('[DEBUG] Platform:', require('react-native').Platform.OS);
   
+  // Progress feedback helper - reduced frequency to prevent glitches
+  let lastProgressUpdate = 0;
+  const updateProgress = (message, percentage = 0) => {
+    console.log(`[PROGRESS] ${percentage}% - ${message}`);
+    // Only call progress callback if significant change (prevent UI flickering)
+    if (progressCallback && (percentage - lastProgressUpdate >= 25 || percentage === 100 || percentage === 0)) {
+      progressCallback({ message, percentage, stage: 'encoding' });
+      lastProgressUpdate = percentage;
+    }
+  };
+
+  
   if (!imageBase64) {
     console.log('[DEBUG] No imageBase64 provided!');
+
     return { error: true, message: 'No image data provided' };
   }
   
@@ -126,40 +168,62 @@ export const encodeFace = async (imageBase64) => {
   // Try multiple approaches for maximum compatibility
   const base64Data = imageBase64.replace(/^data:image\/[a-z]+;base64,/, '');
   
-  const attempts = [
+  // Prioritize Laravel proxy in production for security and reliability
+  const attempts = IS_PRODUCTION ? [
+    { 
+      type: 'laravel_flask_proxy_json', 
+      url: BASE_URL, 
+      endpoint: '/face/encode',
+      useFormData: false,
+      description: 'Laravel proxy to Flask (JSON) - PRODUCTION PREFERRED'
+    },
     { 
       type: 'laravel_flask_proxy', 
       url: BASE_URL, 
       endpoint: '/face/encode',
       useFormData: true,
-      description: 'Laravel proxy to Flask (FormData)'
+      description: 'Laravel proxy to Flask (FormData) - PRODUCTION FALLBACK'
+    }
+  ] : [
+    // Development: Try direct connection first for faster debugging
+    { 
+      type: 'flask_direct_json', 
+      url: FLASK_URL, 
+      endpoint: '/encode',
+      useFormData: false,
+      description: 'Direct Flask connection (JSON) - DEV'
     },
     { 
       type: 'laravel_flask_proxy_json', 
       url: BASE_URL, 
       endpoint: '/face/encode',
       useFormData: false,
-      description: 'Laravel proxy to Flask (JSON)'
+      description: 'Laravel proxy to Flask (JSON) - DEV FALLBACK'
     },
     { 
       type: 'flask_direct', 
       url: FLASK_URL, 
       endpoint: '/encode',
       useFormData: true,
-      description: 'Direct Flask connection (FormData)'
+      description: 'Direct Flask connection (FormData) - DEV FALLBACK 2'
     },
     { 
-      type: 'flask_direct_json', 
-      url: FLASK_URL, 
-      endpoint: '/encode',
-      useFormData: false,
-      description: 'Direct Flask connection (JSON)'
+      type: 'laravel_flask_proxy', 
+      url: BASE_URL, 
+      endpoint: '/face/encode',
+      useFormData: true,
+      description: 'Laravel proxy to Flask (FormData) - DEV FALLBACK 3'
     }
   ];
   
   for (let i = 0; i < attempts.length; i++) {
     const attempt = attempts[i];
     console.log(`[DEBUG] Attempt ${i + 1}/${attempts.length}: ${attempt.description} - ${attempt.url}${attempt.endpoint}`);
+    
+    // Only update progress on first and last attempts to prevent glitches
+    if (i === 0 || i === attempts.length - 1) {
+      updateProgress(`Connecting to server (${i + 1}/${attempts.length})...`, i === 0 ? 40 : 80);
+    }
     
     try {
       const requestConfig = {
@@ -196,12 +260,14 @@ export const encodeFace = async (imageBase64) => {
       console.log('[DEBUG] Response headers:', response.headers);
       console.log('[DEBUG] Response data keys:', Object.keys(response.data || {}));
       console.log('[DEBUG] Response data:', response.data);
+
       
       // Handle Laravel proxy response format
       if (attempt.type.includes('laravel')) {
         // Laravel proxy returns Flask response directly
         const data = response.data;
         if (data.encoding && Array.isArray(data.encoding)) {
+          updateProgress('Face encoding completed successfully!', 100);
           return {
             encoding: data.encoding,
             confidence: data.confidence || 0.8,
@@ -219,6 +285,7 @@ export const encodeFace = async (imageBase64) => {
       if (attempt.type.includes('flask_direct')) {
         const data = response.data;
         if (data.encoding && Array.isArray(data.encoding)) {
+          updateProgress('Face encoding completed successfully!', 100);
           return {
             encoding: data.encoding,
             confidence: data.confidence || 0.8,
@@ -246,8 +313,20 @@ export const encodeFace = async (imageBase64) => {
         hasResponse: !!error.response,
         hasRequest: !!error.request,
         requestURL: error.config?.url,
-        requestMethod: error.config?.method
+        requestMethod: error.config?.method,
+        isProduction: IS_PRODUCTION,
+        environment: __DEV__ ? 'DEVELOPMENT' : 'PRODUCTION'
       });
+      
+      // Production-specific error analysis
+      if (IS_PRODUCTION) {
+        if (error.message?.includes('Network request failed')) {
+          console.log('[PRODUCTION ERROR] Network request failed - possible HTTPS/HTTP mixed content issue');
+        }
+        if (error.code === 'NETWORK_ERROR' && attempt.url.startsWith('http:')) {
+          console.log('[PRODUCTION ERROR] HTTP connection blocked in production - use HTTPS or Laravel proxy');
+        }
+      }
       
       if (error.response?.status === 503) {
         console.log('[DEBUG] Service unavailable (503) - Flask server may be down');
@@ -274,15 +353,28 @@ export const encodeFace = async (imageBase64) => {
 };
 
 
-// ✅ Face recognition with detailed logs
-export const recognizeFace = async (faceEncoding, threshold = 0.6) => {
+// ✅ Face recognition with detailed logs and progress feedback
+export const recognizeFace = async (faceEncoding, threshold = 0.6, progressCallback = null) => {
   console.log('[DEBUG] Calling /recognize-face with threshold:', threshold);
+  
+  // Minimal progress feedback to prevent glitches
+  const updateProgress = (message, percentage = 0) => {
+    console.log(`[PROGRESS] ${percentage}% - ${message}`);
+    // Only update on completion to prevent UI flickering
+    if (progressCallback && (percentage === 100 || percentage === 0)) {
+      progressCallback({ message, percentage, stage: 'recognition' });
+    }
+  };
+  
   try {
+    
     const { data } = await client.post('/recognize-face', {
       face_encoding: faceEncoding,
       confidence_threshold: threshold,
     });
+    
     console.log('[DEBUG] /recognize-face response:', data);
+    updateProgress('Face recognition completed!', 100);
     return data;
   } catch (error) {
     console.log('[DEBUG] /recognize-face error:', error.response?.data || error.message);
@@ -295,8 +387,19 @@ export const recognizeFace = async (faceEncoding, threshold = 0.6) => {
   }
 };
 
-// ✅ Submit violation
-export const submitViolation = async (violation) => {
+// ✅ Submit violation with retry logic for mobile networks and progress feedback
+export const submitViolation = async (violation, retryCount = 0, progressCallback = null) => {
+  const maxRetries = 3;
+  
+  // Simplified progress feedback
+  const updateProgress = (message, percentage = 0) => {
+    console.log(`[PROGRESS] ${percentage}% - ${message}`);
+    // Only update on major milestones to prevent UI glitches
+    if (progressCallback && (percentage === 0 || percentage === 50 || percentage === 100)) {
+      progressCallback({ message, percentage, stage: 'submission' });
+    }
+  };
+  
   try {
     const formattedDate = new Date(violation.violation_date).toISOString().split('T')[0];
     const formattedTime = new Date(violation.violation_time).toTimeString().split(' ')[0];
@@ -310,16 +413,72 @@ export const submitViolation = async (violation) => {
       severity: 'minor',
       allowDuplicate: violation.allowDuplicate || false
     };
-    console.log('[DEBUG] Calling /discipline-officer/violations with:', violationData);
-    const { data } = await client.post('/discipline-officer/violations', violationData);
+    console.log(`[DEBUG] Calling /discipline-officer/violations (attempt ${retryCount + 1}/${maxRetries + 1}) with:`, violationData);
+    
+    updateProgress(`Submitting violation...`, 50);
+    
+    // Create a new client instance with longer timeout for this request
+    const violationClient = axios.create({
+      baseURL: BASE_URL,
+      timeout: 60000, // 60 seconds for mobile networks
+      headers: { 'Content-Type': 'application/json' },
+    });
+    
+    // Add auth interceptor
+    const token = await AsyncStorage.getItem('authToken');
+    if (token) {
+      violationClient.defaults.headers['Authorization'] = `Bearer ${token}`;
+    }
+    
+    const { data } = await violationClient.post('/discipline-officer/violations', violationData);
     console.log('[DEBUG] /discipline-officer/violations response:', data);
+    
+    updateProgress('Submitted successfully!', 100);
     return data;
   } catch (error) {
-    console.log('[DEBUG] /discipline-officer/violations error:', error.response?.data || error.message);
+    console.log(`[DEBUG] /discipline-officer/violations error (attempt ${retryCount + 1}):`, {
+      message: error.message,
+      code: error.code,
+      status: error.response?.status,
+      data: error.response?.data,
+      isNetworkError: error.code === 'NETWORK_ERROR' || error.code === 'ECONNABORTED' || error.message?.includes('Network request failed')
+    });
+    
+    // Handle duplicate violation response
     if (error.response?.status === 409) {
       return error.response.data;
     }
-    throw error;
+    
+    // Retry logic for network errors on mobile
+    const isNetworkError = error.code === 'NETWORK_ERROR' || 
+                          error.code === 'ECONNABORTED' || 
+                          error.code === 'ERR_NETWORK' ||
+                          error.message?.includes('Network request failed') ||
+                          error.message?.includes('timeout');
+    
+    if (isNetworkError && retryCount < maxRetries) {
+      const retryDelay = (retryCount + 1) * 2;
+      console.log(`[DEBUG] Network error detected, retrying in ${retryDelay} seconds...`);
+      updateProgress(`Network error. Retrying...`, 20);
+      
+      // Simple retry delay without glitchy countdown
+      updateProgress(`Retrying in ${retryDelay} seconds...`, 20);
+      await new Promise(resolve => setTimeout(resolve, retryDelay * 1000));
+      
+      return submitViolation(violation, retryCount + 1, progressCallback);
+    }
+    
+    // If all retries failed or non-network error
+    const errorMessage = error.response?.data?.message || 
+                        error.response?.data?.error || 
+                        (isNetworkError ? 'Network connection failed. Please check your internet connection and try again.' : 'Failed to submit violation');
+    
+    return {
+      error: true,
+      message: errorMessage,
+      code: error.code,
+      isNetworkError
+    };
   }
 };
 

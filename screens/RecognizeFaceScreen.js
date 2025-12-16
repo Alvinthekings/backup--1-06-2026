@@ -23,7 +23,7 @@ import {
 } from 'react-native';
 import DropDownPicker from 'react-native-dropdown-picker';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import { encodeFace, recognizeFace, submitViolation, checkDuplicateViolation, BASE_URL } from '../api';
+import { encodeFace, recognizeFace, submitViolation, checkDuplicateViolation } from '../api';
 import axios from 'axios';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { MaterialIcons } from '@expo/vector-icons';
@@ -56,10 +56,10 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
   const [facePositioned, setFacePositioned] = useState(false);
   const [recognitionAttempts, setRecognitionAttempts] = useState(0);
   const [lastRecognitionTime, setLastRecognitionTime] = useState(0);
-  const [networkStatus, setNetworkStatus] = useState('unknown');
-  const [connectionSpeed, setConnectionSpeed] = useState(null);
-  const [lastErrorType, setLastErrorType] = useState(null);
-  const [isTestingConnection, setIsTestingConnection] = useState(false);
+  const [networkError, setNetworkError] = useState(null);
+  const [progressInfo, setProgressInfo] = useState({ message: '', percentage: 0, stage: '' });
+  const [isRetrying, setIsRetrying] = useState(false);
+  const [connectionQuality, setConnectionQuality] = useState('unknown');
 
   // Dropdown state
   const [open, setOpen] = useState(false);
@@ -69,7 +69,7 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
     { label: 'Other (type below)', value: '__custom__' }
   ]);
 
-  // Enhanced configuration
+  // Enhanced configuration with production debugging
   const CONFIG = {
     FACE_DETECTION_THRESHOLD: 0.7,
     RECOGNITION_THRESHOLD: 0.6,
@@ -84,6 +84,14 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
     HIGH_CONFIDENCE_THRESHOLD: 0.75,
     MIN_FACE_CONFIDENCE: 0.3
   };
+
+  // Production environment detection
+  const IS_PRODUCTION = typeof __DEV__ === 'undefined' || !__DEV__;
+  
+  useEffect(() => {
+    console.log('[FACE_RECOGNITION] Environment:', IS_PRODUCTION ? 'PRODUCTION' : 'DEVELOPMENT');
+    console.log('[FACE_RECOGNITION] Platform:', require('react-native').Platform.OS);
+  }, []);
 
   useEffect(() => {
     const loadGuard = async () => {
@@ -105,6 +113,35 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
   const [showTimePicker, setShowTimePicker] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submittedViolation, setSubmittedViolation] = useState(null);
+
+  // Network diagnostics helper
+  const performNetworkDiagnostics = async () => {
+    try {
+      setProgressInfo({ message: 'Testing connection...', percentage: 25, stage: 'diagnostics' });
+      
+      // Import the checkNetworkConnectivity from your API
+      const { checkNetworkConnectivity } = require('../api');
+      const result = await checkNetworkConnectivity();
+      
+      setProgressInfo({ message: 'Connection test complete', percentage: 100, stage: 'diagnostics' });
+      
+      if (result.connected) {
+        setConnectionQuality('good');
+        return { success: true, message: 'Connection restored' };
+      } else {
+        if (result.isMobileDataIssue) {
+          setConnectionQuality('weak');
+          return { success: false, message: 'Mobile data connection issues detected' };
+        } else {
+          setConnectionQuality('none');
+          return { success: false, message: 'No internet connection' };
+        }
+      }
+    } catch (error) {
+      setConnectionQuality('poor');
+      return { success: false, message: 'Connection test failed' };
+    }
+  };
 
   // Enhanced helper functions
   const validateImageQuality = (photo) => {
@@ -165,70 +202,104 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
     return true;
   };
 
+  const analyzeNetworkError = (error) => {
+    console.log('[DEBUG] Analyzing network error:', error);
+    
+    // Network connection errors
+    if (error.code === 'NETWORK_ERROR' || error.code === 'ERR_NETWORK') {
+      return {
+        type: 'no_internet',
+        message: 'No internet connection detected',
+        icon: 'wifi-off'
+      };
+    }
+    
+    // Timeout errors (weak connection)
+    if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
+      return {
+        type: 'weak_connection',
+        message: 'Weak internet connection - request timed out',
+        icon: 'signal-wifi-bad'
+      };
+    }
+    
+    // Server unavailable
+    if (error.response?.status === 503 || error.response?.status === 502) {
+      return {
+        type: 'server_unavailable',
+        message: 'Face recognition server temporarily unavailable',
+        icon: 'cloud-off'
+      };
+    }
+    
+    // Authentication errors
+    if (error.response?.status === 401) {
+      return {
+        type: 'auth_error',
+        message: 'Authentication failed - please login again',
+        icon: 'lock'
+      };
+    }
+    
+    // Rate limiting or too many requests
+    if (error.response?.status === 429) {
+      return {
+        type: 'rate_limit',
+        message: 'Too many requests - please wait a moment',
+        icon: 'hourglass-empty'
+      };
+    }
+    
+    // DNS or host resolution errors
+    if (error.message?.includes('getaddrinfo ENOTFOUND') || error.message?.includes('Network request failed')) {
+      return {
+        type: 'dns_error',
+        message: 'Cannot reach server - check internet connection',
+        icon: 'dns'
+      };
+    }
+    
+    // SSL/Certificate errors
+    if (error.message?.includes('SSL') || error.message?.includes('certificate')) {
+      return {
+        type: 'ssl_error',
+        message: 'Secure connection failed',
+        icon: 'security'
+      };
+    }
+    
+    // Generic error with response (server error)
+    if (error.response) {
+      return {
+        type: 'server_error',
+        message: `Server error (${error.response.status}) - please try again`,
+        icon: 'error'
+      };
+    }
+    
+    // Production-specific errors
+    if (IS_PRODUCTION && error.message?.includes('Network request failed')) {
+      return {
+        type: 'production_network_error',
+        message: 'Production network security policy blocking connection',
+        icon: 'security'
+      };
+    }
+    
+    // Generic network/connection error
+    return {
+      type: 'connection_error',
+      message: 'Connection failed - check your internet',
+      icon: 'error-outline'
+    };
+  };
+
   const resetRecognition = () => {
     setRecognitionAttempts(0);
     setLastRecognitionTime(0);
     setDetectionStatus('no_face');
     setLiveRecognition(null);
-    setLastErrorType(null);
-  };
-
-  // Network diagnostics function
-  const testNetworkConnection = async () => {
-    setIsTestingConnection(true);
-    const startTime = Date.now();
-    
-    try {
-      // Test basic connectivity first
-      const response = await fetch('https://www.google.com/generate_204', {
-        method: 'HEAD',
-        timeout: 5000,
-        cache: 'no-cache'
-      });
-      
-      const responseTime = Date.now() - startTime;
-      
-      if (response.ok) {
-        // Determine connection speed based on response time
-        let speed = 'slow';
-        if (responseTime < 500) speed = 'excellent';
-        else if (responseTime < 1000) speed = 'good';
-        else if (responseTime < 2000) speed = 'fair';
-        
-        setNetworkStatus('connected');
-        setConnectionSpeed({ responseTime, speed });
-        
-        // Test API server connectivity
-        try {
-          const apiStartTime = Date.now();
-          const apiResponse = await fetch(`${BASE_URL}/health`, {
-            method: 'GET',
-            timeout: 8000,
-          });
-          const apiResponseTime = Date.now() - apiStartTime;
-          
-          if (apiResponse.ok) {
-            console.log('[NETWORK] API server reachable:', apiResponseTime + 'ms');
-            return { status: 'good', apiTime: apiResponseTime, internetTime: responseTime };
-          } else {
-            console.log('[NETWORK] API server issues:', apiResponse.status);
-            return { status: 'api_issues', internetTime: responseTime };
-          }
-        } catch (apiError) {
-          console.log('[NETWORK] API server unreachable:', apiError.message);
-          return { status: 'api_unreachable', internetTime: responseTime };
-        }
-      } else {
-        setNetworkStatus('limited');
-        return { status: 'limited' };
-      }
-    } catch (error) {
-      console.log('[NETWORK] Connection test failed:', error.message);
-      setNetworkStatus('offline');
-      return { status: 'offline', error: error.message };
-    } finally {
-      setIsTestingConnection(false);
-    }
+    setNetworkError(null);
   };
 
   // Enhanced live recognition with improved quality control
@@ -239,9 +310,13 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
         try {
           if (cameraRef.current && !isProcessing && shouldProcessRecognition()) {
             setIsProcessing(true);
-            setDetectionStatus('detecting');
             setLastRecognitionTime(Date.now());
             setRecognitionAttempts(prev => prev + 1);
+            
+            // Debounce status updates to prevent UI glitches
+            if (recognitionAttempts % 3 === 0) {
+              setDetectionStatus('detecting');
+            }
             
             console.log('[DEBUG] Taking picture for face recognition... Attempt:', recognitionAttempts + 1);
             
@@ -267,8 +342,13 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
             }
 
             if (photo?.base64) {
-              // Call encodeFace with improved error handling
-              const encResponse = await encodeFace(photo.base64);
+              // Call encodeFace with minimal progress updates
+              const encResponse = await encodeFace(photo.base64, (progress) => {
+                // Only update progress every 25% to prevent UI flickering
+                if (progress.percentage % 25 === 0 || progress.percentage === 100) {
+                  setProgressInfo(progress);
+                }
+              });
               console.log('[DEBUG] encodeFace response:', {
                 hasEncoding: !!encResponse?.encoding,
                 hasBbox: !!encResponse?.bbox,
@@ -331,8 +411,13 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
                 });
 
                 if (insideCircle) {
-                  // Proceed with face recognition
-                  const recognition = await recognizeFace(encResponse.encoding);
+                  // Proceed with face recognition with minimal updates
+                  const recognition = await recognizeFace(encResponse.encoding, 0.6, (progress) => {
+                    // Only update on significant progress changes
+                    if (progress.percentage >= 90) {
+                      setProgressInfo(progress);
+                    }
+                  });
                   console.log('[DEBUG] recognizeFace response:', {
                     success: recognition?.success,
                     hasMatches: !!recognition?.data?.matches?.length,
@@ -399,36 +484,43 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
         } catch (error) {
           console.log('[DEBUG] Live recognition error:', error);
           
-          // Analyze the error type for better user feedback
-          let errorType = 'unknown';
-          if (error.code === 'NETWORK_ERROR' || error.message?.includes('Network request failed')) {
-            errorType = 'network';
-          } else if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
-            errorType = 'timeout';
-          } else if (error.response?.status >= 500) {
-            errorType = 'server';
-          } else if (error.response?.status === 401) {
-            errorType = 'auth';
+          // Batch state updates to prevent UI glitches
+          const networkErrorInfo = analyzeNetworkError(error);
+          
+          // Only update states if they're significantly different
+          if (networkErrorInfo.type === 'no_internet' && connectionQuality !== 'none') {
+            setConnectionQuality('none');
+            setNetworkError(networkErrorInfo);
+          } else if (networkErrorInfo.type === 'weak_connection' && connectionQuality !== 'weak') {
+            setConnectionQuality('weak');
           }
           
-          setLastErrorType(errorType);
+          // Clear progress without flickering
+          setProgressInfo({ message: '', percentage: 0, stage: '' });
           
-          // Perform network test if it's a network-related error
-          if (errorType === 'network' || errorType === 'timeout') {
-            const networkTest = await testNetworkConnection();
-            console.log('[DEBUG] Network test result:', networkTest);
-          }
-          
-          // Only set error status if we haven't had any successful recognitions
-          if (recognitionAttempts <= 3) {
-            setDetectionStatus('error');
+          // Set appropriate detection status based on error type
+          if (networkErrorInfo.type === 'no_internet' || networkErrorInfo.type === 'dns_error') {
+            setDetectionStatus('no_internet');
+          } else if (networkErrorInfo.type === 'weak_connection') {
+            setDetectionStatus('weak_connection');
+          } else if (networkErrorInfo.type === 'server_unavailable') {
+            setDetectionStatus('server_unavailable');
+          } else if (networkErrorInfo.type === 'auth_error') {
+            setDetectionStatus('auth_error');
+          } else if (networkErrorInfo.type === 'rate_limit') {
+            setDetectionStatus('rate_limit');
           } else {
-            setDetectionStatus('no_face');
+            // For other errors, use generic error status
+            if (recognitionAttempts <= 3) {
+              setDetectionStatus('connection_error');
+            } else {
+              setDetectionStatus('no_face');
+            }
           }
         } finally {
           setIsProcessing(false);
         }
-      }, recognizedStudent ? 5000 : CONFIG.RECOGNITION_INTERVAL); // Slower polling if already recognized
+      }, recognizedStudent ? 8000 : Math.max(CONFIG.RECOGNITION_INTERVAL, 3000)); // Reduce polling frequency to prevent glitches
     }
     return () => clearInterval(interval);
   }, [capturedPhoto, permission, isProcessing, step, recognitionAttempts, lastRecognitionTime, recognizedStudent]);
@@ -439,9 +531,19 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
   };
 
   const handleManualRetry = () => {
+    setIsRetrying(true);
     resetRecognition();
     setIsProcessing(false);
     setDetectionStatus('detecting');
+    setNetworkError(null);
+    setProgressInfo({ message: '', percentage: 0, stage: '' });
+    
+    // Reset retry state immediately to prevent glitches
+    setTimeout(() => {
+      if (step === 'recognize') {
+        setIsRetrying(false);
+      }
+    }, 500);
   };
 
   const handleDateChange = (event, selectedDate) => {
@@ -475,7 +577,7 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
           <View style={styles.statusMessage}>
             <ActivityIndicator size="small" color="#ffffff" />
             <Text style={styles.statusText}>
-              Analyzing face... ({recognitionAttempts}/{CONFIG.MAX_RECOGNITION_ATTEMPTS})
+              {progressInfo.message || 'Analyzing face...'}
             </Text>
           </View>
         );
@@ -498,12 +600,11 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
           </View>
         );
       case 'low_confidence':
-        const conf = liveRecognition?.confidence || 0;
         return (
           <View style={[styles.statusMessage, { backgroundColor: 'rgba(255, 152, 0, 0.9)' }]}>
             <MaterialIcons name="warning" size={24} color="white" />
             <Text style={styles.statusText}>
-              {conf >= 0.5 ? 'Almost there!' : 'Low confidence'} ({(conf * 100).toFixed(1)}%) - Hold steady
+              Hold steady for better recognition
             </Text>
           </View>
         );
@@ -527,43 +628,75 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
             </Text>
           </View>
         );
-      case 'error':
-        const getErrorMessage = () => {
-          switch (lastErrorType) {
-            case 'network':
-              return networkStatus === 'offline' 
-                ? 'No internet connection. Check WiFi/data.'
-                : 'Weak internet connection. Move closer to router.';
-            case 'timeout':
-              return connectionSpeed?.speed === 'slow'
-                ? `Slow connection (${connectionSpeed?.responseTime}ms). Try again.`
-                : 'Server timeout. Check your connection.';
-            case 'server':
-              return 'Server temporarily down. Try again later.';
-            case 'auth':
-              return 'Authentication expired. Please re-login.';
-            default:
-              return networkStatus === 'connected'
-                ? 'Recognition service error. Retry in a moment.'
-                : 'Connection issues. Check internet and retry.';
-          }
-        };
-        
-        const getErrorIcon = () => {
-          switch (lastErrorType) {
-            case 'network': return 'wifi-off';
-            case 'timeout': return 'hourglass-empty';
-            case 'server': return 'cloud-off';
-            case 'auth': return 'lock';
-            default: return 'error';
-          }
-        };
-        
+      case 'no_internet':
         return (
           <View style={[styles.statusMessage, { backgroundColor: 'rgba(244, 67, 54, 0.9)' }]}>
-            <MaterialIcons name={getErrorIcon()} size={24} color="white" />
+            <MaterialIcons name="wifi-off" size={24} color="white" />
             <Text style={styles.statusText}>
-              {getErrorMessage()}
+              No internet connection - check your network
+            </Text>
+          </View>
+        );
+      case 'weak_connection':
+        return (
+          <View style={[styles.statusMessage, { backgroundColor: 'rgba(255, 152, 0, 0.9)' }]}>
+            <MaterialIcons name="signal-wifi-bad" size={24} color="white" />
+            <Text style={styles.statusText}>
+              Weak connection - please wait
+            </Text>
+          </View>
+        );
+      case 'server_unavailable':
+        return (
+          <View style={[styles.statusMessage, { backgroundColor: 'rgba(244, 67, 54, 0.9)' }]}>
+            <MaterialIcons name="cloud-off" size={24} color="white" />
+            <Text style={styles.statusText}>
+              Face recognition server unavailable
+            </Text>
+          </View>
+        );
+      case 'auth_error':
+        return (
+          <View style={[styles.statusMessage, { backgroundColor: 'rgba(244, 67, 54, 0.9)' }]}>
+            <MaterialIcons name="lock" size={24} color="white" />
+            <Text style={styles.statusText}>
+              Authentication error - please login again
+            </Text>
+          </View>
+        );
+      case 'rate_limit':
+        return (
+          <View style={[styles.statusMessage, { backgroundColor: 'rgba(255, 152, 0, 0.9)' }]}>
+            <MaterialIcons name="hourglass-empty" size={24} color="white" />
+            <Text style={styles.statusText}>
+              Too many requests - please wait ({Math.max(0, 30 - recognitionAttempts)}s)
+            </Text>
+          </View>
+        );
+      case 'production_network_error':
+        return (
+          <View style={[styles.statusMessage, { backgroundColor: 'rgba(244, 67, 54, 0.9)' }]}>
+            <MaterialIcons name="security" size={24} color="white" />
+            <Text style={styles.statusText}>
+              Production security policy blocking connection
+            </Text>
+          </View>
+        );
+      case 'connection_error':
+        return (
+          <View style={[styles.statusMessage, { backgroundColor: 'rgba(244, 67, 54, 0.9)' }]}>
+            <MaterialIcons name="error-outline" size={24} color="white" />
+            <Text style={styles.statusText}>
+              Connection failed - check your internet
+            </Text>
+          </View>
+        );
+      case 'error':
+        return (
+          <View style={[styles.statusMessage, { backgroundColor: 'rgba(244, 67, 54, 0.9)' }]}>
+            <MaterialIcons name="error" size={24} color="white" />
+            <Text style={styles.statusText}>
+              {networkError?.message || 'Recognition error - please try again'}
             </Text>
           </View>
         );
@@ -618,6 +751,27 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
       }
     } catch (error) {
       console.log("Error checking duplicate:", error);
+      
+      // Analyze network error for duplicate check
+      const networkErrorInfo = analyzeNetworkError(error);
+      
+      if (networkErrorInfo.type === 'no_internet' || networkErrorInfo.type === 'dns_error') {
+        Alert.alert(
+          'No Internet Connection', 
+          'Cannot verify duplicate violations. Please check your internet connection and try again.',
+          [{ text: 'OK' }]
+        );
+        return;
+      } else if (networkErrorInfo.type === 'weak_connection') {
+        Alert.alert(
+          'Weak Connection', 
+          'Network timeout while checking for duplicates. Please try again or move to an area with better signal.',
+          [{ text: 'OK' }]
+        );
+        return;
+      }
+      
+      // For other errors, proceed with submission (as before)
       const formattedDate = new Date(
         violation.violation_date.getTime() - (violation.violation_date.getTimezoneOffset() * 60000)
       ).toISOString().split('T')[0];
@@ -630,6 +784,8 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
 
   const submitViolationData = async (formattedDate, formattedTime, allowDuplicate = false) => {
     setIsSubmitting(true);
+    setProgressInfo({ message: 'Preparing violation report...', percentage: 10, stage: 'submission' });
+    
     try {
       const violationData = {
         ...violation,
@@ -642,7 +798,9 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
 
       console.log('Submitting violation with data:', violationData);
       
-      const response = await submitViolation(violationData);
+      const response = await submitViolation(violationData, 0, (progress) => {
+        setProgressInfo(progress);
+      });
 
       if (response.success) {
         setSubmittedViolation({
@@ -669,7 +827,40 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
       }
     } catch (error) {
       console.log("Submit violation error:", error);
-      Alert.alert('Error', error.message || 'An unexpected error occurred');
+      
+      // Analyze network error for violation submission
+      const networkErrorInfo = analyzeNetworkError(error);
+      
+      let alertTitle = 'Submission Failed';
+      let alertMessage = 'An unexpected error occurred';
+      
+      switch (networkErrorInfo.type) {
+        case 'no_internet':
+        case 'dns_error':
+          alertTitle = 'No Internet Connection';
+          alertMessage = 'Cannot submit violation report. Please check your internet connection and try again.';
+          break;
+        case 'weak_connection':
+          alertTitle = 'Weak Connection';
+          alertMessage = 'Network timeout during submission. Please try again or move to an area with better signal strength.';
+          break;
+        case 'server_unavailable':
+          alertTitle = 'Server Unavailable';
+          alertMessage = 'The server is temporarily unavailable. Please try again in a few moments.';
+          break;
+        case 'auth_error':
+          alertTitle = 'Authentication Error';
+          alertMessage = 'Your session has expired. Please logout and login again.';
+          break;
+        case 'rate_limit':
+          alertTitle = 'Too Many Requests';
+          alertMessage = 'You are submitting too quickly. Please wait a moment before trying again.';
+          break;
+        default:
+          alertMessage = networkErrorInfo.message || error.message || 'An unexpected error occurred';
+      }
+      
+      Alert.alert(alertTitle, alertMessage);
     } finally {
       setIsSubmitting(false);
     }
@@ -711,21 +902,18 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
           <View style={styles.faceGuide} />
           
           <View style={styles.overlayInfo}>
-            {/* Network Status Indicator */}
-            {(networkStatus !== 'unknown' && networkStatus !== 'connected') && (
-              <View style={[styles.networkIndicator, {
-                backgroundColor: networkStatus === 'offline' 
-                  ? 'rgba(244, 67, 54, 0.9)' 
-                  : 'rgba(255, 152, 0, 0.9)'
-              }]}>
+            {/* Minimal connection indicator - only show on real issues */}
+            {(connectionQuality === 'none' || connectionQuality === 'weak') && (
+              <View style={[styles.connectionIndicator, 
+                connectionQuality === 'none' ? styles.connectionNone : styles.connectionWeak
+              ]}>
                 <MaterialIcons 
-                  name={networkStatus === 'offline' ? 'wifi-off' : 'signal-wifi-bad'} 
+                  name={connectionQuality === 'none' ? 'wifi-off' : 'signal-wifi-bad'} 
                   size={16} 
                   color="white" 
                 />
-                <Text style={styles.networkText}>
-                  {networkStatus === 'offline' ? 'Offline' : 'Poor Connection'}
-                  {connectionSpeed && ` (${connectionSpeed.responseTime}ms)`}
+                <Text style={styles.connectionText}>
+                  {connectionQuality === 'none' ? 'No Internet' : 'Weak Signal'}
                 </Text>
               </View>
             )}
@@ -758,42 +946,21 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
               <Text style={styles.buttonText}>Flip</Text>
             </TouchableOpacity>
             
-            {(detectionStatus === 'error' || detectionStatus === 'no_match' || 
-              detectionStatus === 'low_confidence' || recognitionAttempts >= CONFIG.MAX_RECOGNITION_ATTEMPTS) && (
-              <TouchableOpacity style={styles.retryButton} onPress={handleManualRetry}>
-                <MaterialIcons name="refresh" size={24} color="white" />
-                <Text style={styles.buttonText}>Retry</Text>
-              </TouchableOpacity>
-            )}
-            
-            {/* Network Test Button - shows when there are connection issues */}
-            {(lastErrorType === 'network' || lastErrorType === 'timeout' || networkStatus === 'offline') && (
+            {/* Simplified retry button - only show on serious errors */}
+            {(detectionStatus === 'no_internet' || detectionStatus === 'server_unavailable' ||
+              recognitionAttempts >= CONFIG.MAX_RECOGNITION_ATTEMPTS) && (
               <TouchableOpacity 
-                style={[styles.retryButton, { backgroundColor: 'rgba(33, 150, 243, 0.95)' }]} 
-                onPress={async () => {
-                  const result = await testNetworkConnection();
-                  Alert.alert(
-                    'Connection Test',
-                    result.status === 'good' 
-                      ? `✅ Connection OK\nInternet: ${result.internetTime}ms\nAPI: ${result.apiTime}ms`
-                      : result.status === 'api_unreachable'
-                      ? `⚠️ Internet OK (${result.internetTime}ms) but API server unreachable`
-                      : result.status === 'api_issues'
-                      ? `⚠️ Internet OK (${result.internetTime}ms) but API server has issues`
-                      : result.status === 'offline'
-                      ? '❌ No internet connection'
-                      : '⚠️ Limited connectivity'
-                  );
-                }}
-                disabled={isTestingConnection}
+                style={[styles.retryButton, isRetrying && styles.disabledButton]} 
+                onPress={handleManualRetry}
+                disabled={isRetrying}
               >
-                {isTestingConnection ? (
-                  <ActivityIndicator size="small" color="white" />
-                ) : (
-                  <MaterialIcons name="network-check" size={24} color="white" />
-                )}
+                <MaterialIcons 
+                  name={isRetrying ? "hourglass-empty" : "refresh"} 
+                  size={24} 
+                  color="white" 
+                />
                 <Text style={styles.buttonText}>
-                  {isTestingConnection ? 'Testing...' : 'Test Network'}
+                  {isRetrying ? 'Retrying...' : 'Retry'}
                 </Text>
               </TouchableOpacity>
             )}
@@ -817,6 +984,20 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
             <Text style={[styles.instructionText, { color: '#FF9800' }]}>
               • Try different lighting or angle if recognition fails
             </Text>
+          )}
+          {/* Simple troubleshooting - only show on persistent connection issues */}
+          {detectionStatus === 'no_internet' && recognitionAttempts > 10 && (
+            <View style={styles.networkTroubleshooting}>
+              <Text style={[styles.instructionText, { color: '#F44336', fontWeight: 'bold' }]}>
+                Connection Issues:
+              </Text>
+              <Text style={[styles.instructionText, { color: '#F44336' }]}>
+                • Check your internet connection
+              </Text>
+              <Text style={[styles.instructionText, { color: '#F44336' }]}>
+                • Try switching between WiFi and Mobile Data
+              </Text>
+            </View>
           )}
         </View>
       </View>
@@ -940,7 +1121,19 @@ const RecognizeAndSubmitViolation = ({ navigation }) => {
             disabled={isSubmitting}
           >
             {isSubmitting ? (
-              <ActivityIndicator color="white" />
+              <View style={styles.submissionProgress}>
+                <ActivityIndicator color="white" size="small" />
+                <View style={styles.submissionProgressText}>
+                  <Text style={[styles.submitButtonText, { fontSize: 14 }]}>
+                    {progressInfo.message || 'Submitting...'}
+                  </Text>
+                  {progressInfo.percentage > 0 && (
+                    <View style={styles.submissionProgressBar}>
+                      <View style={[styles.submissionProgressFill, { width: `${progressInfo.percentage}%` }]} />
+                    </View>
+                  )}
+                </View>
+              </View>
             ) : (
               <Text style={styles.submitButtonText}>
                 Submit Violation Report
@@ -1078,20 +1271,35 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   
-  networkIndicator: {
+  progressContainer: {
+    flex: 1,
+    marginLeft: 8,
+  },
+  
+  // Removed glitchy progress bar styles
+  
+  connectionIndicator: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 15,
-    marginBottom: 5,
+    marginBottom: 8,
   },
   
-  networkText: {
+  connectionNone: {
+    backgroundColor: 'rgba(244, 67, 54, 0.85)',
+  },
+  
+  connectionWeak: {
+    backgroundColor: 'rgba(255, 152, 0, 0.85)',
+  },
+  
+  connectionText: {
     color: 'white',
-    fontWeight: '600',
     fontSize: 12,
-    marginLeft: 6,
+    fontWeight: 'bold',
+    marginLeft: 4,
   },
   
   recognizedInfo: {
@@ -1121,6 +1329,14 @@ const styles = StyleSheet.create({
     justifyContent: 'space-around', 
     alignItems: 'center',
   },
+  
+  actionButtonsContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  
+  // Removed diagnostics button to prevent layout glitches
   
   flipButton: {
     flexDirection: 'row',
@@ -1176,6 +1392,18 @@ const styles = StyleSheet.create({
     color: '#388E3C',
     marginBottom: 5,
   },
+
+  networkTroubleshooting: {
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(244, 67, 54, 0.3)',
+    backgroundColor: '#FFEBEE',
+    borderRadius: 12,
+    padding: 12,
+  },
+  
+  // Removed complex troubleshooting styles to prevent layout glitches
 
   // Form styles (keeping your existing styles)
   formContainer: {
@@ -1332,6 +1560,31 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontSize: 17,
     letterSpacing: 0.3,
+  },
+  
+  submissionProgress: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  
+  submissionProgressText: {
+    marginLeft: 12,
+    flex: 1,
+  },
+  
+  submissionProgressBar: {
+    height: 4,
+    backgroundColor: 'rgba(255, 255, 255, 0.3)',
+    borderRadius: 2,
+    marginTop: 4,
+    overflow: 'hidden',
+  },
+  
+  submissionProgressFill: {
+    height: '100%',
+    backgroundColor: 'white',
+    borderRadius: 2,
   },
 
   // Minimalist Step 3 UI styles (keeping your existing success page styles)
